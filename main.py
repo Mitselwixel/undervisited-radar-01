@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
-"""Undervisited Radar — GBM-150 entry.
+"""Undervisited Radar: Rank the Next Roblox Breakout.
 
-Reads one Roblox snapshot (games with 14 days of daily visits) and ranks the
-eligible games (visits < 25000) most likely to break out past 100k visits in
-the next 30 days.
+Pure-stdlib entry. Loads a fitted GBM-150 (weights.json, next to this file),
+scores each eligible game (visits < 25000) with a breakout probability
+P = 1 - Phi((log(1/ratio) - mu_logM) / sigma) and ranks by P desc.
 
-Model: gradient-boosted depth-3 trees (150 trees, lr 0.08, min_leaf 20) fit
-on log M, where M = future30 / (30 * last3). Breakout probability
-P = 1 - Phi((log(1/ratio) - mu_logM) / sigma). Policy: rank by P desc, keep
-P >= 0.15 (max 10); output [] if best P < 0.15 or (drift < 1.09 and best
-P < 0.75); degenerate snapshots (<= 2 eligible) output the single best game
-if its P >= 0.05.
-
-Stdlib only. Deterministic (ties broken by game id). Never crashes: any
-exception yields {"ranked": []}.
+Driver: reads the snapshot from MAKEFUN_INPUT_DIR (single <id>.in file),
+or argv[1]/argv[2], or /input + /output; writes {"ranked": [...]} to
+<id>.out in the output dir. Never crashes: any exception yields
+{"ranked": []}. Deterministic, no network, no randomness, no time use.
 """
+
 import json
 import math
 import os
@@ -27,14 +23,14 @@ FEATS = ["g7", "g3", "slope", "slope7", "r2", "spike", "last_share", "fav",
          "l_first", "l_last3", "up7"]
 LOGF = {"fav", "sess", "age", "mom"}
 
-KEEP = 0.15        # minimum P to be picked
-EMPTY = 0.15       # best P below this -> []
-DRIFT_GATE = 1.09  # platform drift below this needs a very confident best pick
-DRIFT_P_GATE = 0.75
-DEGEN_P = 0.05     # degenerate snapshot: single best game needs P >= this
+P_KEEP = 0.15
+P_EMPTY = 0.15
+DRIFT_GATE = 1.09
+P_GATE = 0.75
+DEGEN_MAX = 2
+DEGEN_P = 0.05
 MAX_PICKS = 10
 ELIGIBLE_VISITS = 25000
-TARGET_VISITS = 100000
 
 
 def clamp(x, lo, hi):
@@ -96,7 +92,7 @@ def feats(g):
     nz = [v for v in d if v > 0]
     first_val = nz[0] if nz else 0
     up7 = sum(1 for i in range(max(1, n - 6), n) if d[i] >= d[i - 1] and d[i] > 0)
-    req_rate = (TARGET_VISITS - visits) / 30.0
+    req_rate = (100000 - visits) / 30.0
     ratio = last3 / req_rate if req_rate > 0 else 99.0
     return dict(g7=g7, g3=g3, slope=clamp(slope, -0.4, 0.6),
                 slope7=clamp(slope7, -0.4, 0.6), r2=r2, spike=spike,
@@ -110,159 +106,147 @@ def vec(f):
     return [math.log(max(f[k], 1e-3)) if k in LOGF else f[k] for k in FEATS]
 
 
+def _unpack_weights(weights):
+    if isinstance(weights, dict):
+        return weights["init"], weights["lr"], weights["trees"], weights["sigma"]
+    init, lr, trees, sigma = weights
+    return init, lr, trees, sigma
+
+
 def _pred1(t, x):
-    # Trees serialize as JSON lists; accept lists and tuples alike.
     while isinstance(t, (list, tuple)):
         j, thr, l, r = t
         t = l if x[j] <= thr else r
     return t
 
 
-def predict(base, lr, trees, x):
-    s = base
+def _predict(init, lr, trees, x):
+    s = init
     for tr in trees:
         s += lr * _pred1(tr, x)
     return s
 
 
-def _unpack_weights(w):
-    if isinstance(w, dict):
-        base = w.get("base", w.get("init"))
-        lr = w.get("lr", 0.08)
-        sigma = w.get("sigma")
-        trees = w.get("trees")
-    else:
-        base, lr, trees = w[0], w[1], w[2]
-        sigma = w[3] if len(w) > 3 else None
-    if sigma is None:
-        sigma = 0.5601
-    return base, lr, sigma, trees
+def _valid_game(g):
+    """True iff g carries every field rank_snapshot needs, with sane types.
+
+    One malformed game must never sink the whole case: callers skip games
+    that fail this check instead of letting feats() raise on a missing key.
+    """
+    if not isinstance(g, dict):
+        return False
+    if not isinstance(g.get("id"), str) or not g["id"]:
+        return False
+    if not isinstance(g.get("visits"), (int, float)) or isinstance(g.get("visits"), bool):
+        return False
+    d = g.get("daily_visits")
+    if not isinstance(d, list) or not d:
+        return False
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in d):
+        return False
+    if not isinstance(g.get("favorites"), (int, float)):
+        return False
+    if not isinstance(g.get("avg_session_min"), (int, float)):
+        return False
+    if not isinstance(g.get("days_since_release"), (int, float)):
+        return False
+    return True
 
 
-def load_model():
-    here = os.path.dirname(os.path.abspath(__file__))
-    with open(os.path.join(here, "weights.json")) as fh:
-        w = json.load(fh)
-    return _unpack_weights(w)
-
-
-def drift(games):
-    daily = [0.0] * 14
+def _drift(games):
+    daily = [0] * 14
     for g in games:
-        try:
-            dv = g["daily_visits"]
-        except Exception:
+        d = g.get("daily_visits") if isinstance(g, dict) else None
+        if not isinstance(d, list):
             continue
-        for i, v in enumerate(dv[-14:]):
-            daily[i] += v
-    return (sum(daily[-3:]) / 3) / (sum(daily[:3]) / 3 or 1)
-
-
-def rank_games(games, model):
-    base, lr, sigma, trees = model
-    scored = []
-    for g in games:
-        try:
-            gid = g["id"]
-            if g["visits"] >= ELIGIBLE_VISITS:
-                continue
-            f = feats(g)
-            last3 = sum(g["daily_visits"][-3:]) / 3.0
-        except Exception:
-            continue
-        if last3 <= 0:
-            scored.append((0.0, gid))
-            continue
-        mu = predict(base, lr, trees, vec(f))
-        need = math.log(1.0 / max(f["ratio"], 1e-6))
-        p = 1.0 - norm_cdf((need - mu) / sigma)
-        scored.append((p, gid))
-    # Rank by P desc; ties broken by id asc for determinism.
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    if not scored:
-        return []
-    if len(scored) <= 2:
-        # Degenerate snapshot: single best game only, if confident enough.
-        if scored[0][0] >= DEGEN_P:
-            return [scored[0][1]]
-        return []
-    d = drift(games)
-    best = scored[0][0]
-    if best < EMPTY or (d < DRIFT_GATE and best < DRIFT_P_GATE):
-        return []
-    return [gid for p, gid in scored[:MAX_PICKS] if p >= KEEP]
+        for i, v in enumerate(d[-14:]):
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                daily[i] += v
+    first = sum(daily[:3]) / 3.0
+    last = sum(daily[-3:]) / 3.0
+    return last / first if first > 0 else 1.0
 
 
 def rank_snapshot(snapshot, weights):
-    """Rank one snapshot dict {"games": [...]} with a weights mapping
-    (as loaded from weights.json). Returns the ranked list of game ids."""
-    return rank_games(snapshot["games"], _unpack_weights(weights))
+    init, lr, trees, sigma = _unpack_weights(weights)
+    games = snapshot["games"]
+    scored = []
+    for g in games:
+        if not _valid_game(g):
+            continue
+        if g["visits"] >= ELIGIBLE_VISITS:
+            continue
+        f = feats(g)
+        last3 = sum(g["daily_visits"][-3:]) / 3.0
+        if last3 <= 0:
+            scored.append((0.0, g["id"]))
+            continue
+        mu = _predict(init, lr, trees, vec(f))
+        need = math.log(1.0 / max(f["ratio"], 1e-6))
+        p = 1.0 - norm_cdf((need - mu) / sigma)
+        scored.append((p, g["id"]))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    if not scored:
+        return []
+    drift = _drift(games)
+    if len(scored) <= DEGEN_MAX:
+        if scored[0][0] >= DEGEN_P:
+            return [scored[0][1]]
+        return []
+    best = scored[0][0]
+    if best < P_EMPTY or (drift < DRIFT_GATE and best < P_GATE):
+        return []
+    return [gid for p, gid in scored[:MAX_PICKS] if p >= P_KEEP]
 
 
-def find_input_file(input_dir):
-    names = sorted(n for n in os.listdir(input_dir) if n.endswith(".in"))
-    if len(names) != 1:
-        raise ValueError("expected exactly one .in file in input dir")
-    return os.path.join(input_dir, names[0]), names[0][:-3]
+def _load_weights():
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "weights.json")) as fh:
+        return json.load(fh)
 
 
-def resolve(argv):
-    """Return (input_path, output_path, case_id).
-
-    Precedence: MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR env (harness driver),
-    then argv[1]/argv[2] (file or directory), then /input + /output.
-    """
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
-    if len(argv) >= 3:
-        inp, outp = argv[1], argv[2]
-        if os.path.isdir(inp):
-            in_path, cid = find_input_file(inp)
-            out_path = outp if outp.endswith(".out") else os.path.join(outp, cid + ".out")
-            return in_path, out_path, cid
-        cid = os.path.splitext(os.path.basename(inp))[0]
-        return inp, outp, cid
-    if in_dir:
-        in_path, cid = find_input_file(in_dir)
-        return in_path, os.path.join(out_dir or "/output", cid + ".out"), cid
-    if len(argv) == 2:
-        # Single argv: input file, answer on stdout.
-        inp = argv[1]
-        if os.path.isdir(inp):
-            in_path, cid = find_input_file(inp)
-            return in_path, None, cid
-        cid = os.path.splitext(os.path.basename(inp))[0]
-        return inp, None, cid
-    in_path, cid = find_input_file("/input")
-    return in_path, os.path.join("/output", cid + ".out"), cid
+def _write_output(out_path, ranked):
+    data = json.dumps({"ranked": ranked}, separators=(",", ":")).encode()
+    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
 
 
 def main(argv):
     out_path = None
-    ranked = []
     try:
-        in_path, out_path, _cid = resolve(argv)
-        with open(in_path, "r") as fh:
-            snap = json.load(fh)
-        games = snap["games"]
-        model = load_model()
-        ranked = rank_games(games, model)
-    except Exception:
-        ranked = []
-    payload = json.dumps({"ranked": ranked}).encode("utf-8")
-    try:
-        if out_path:
-            with open(out_path, "wb") as fh:
-                fh.write(payload)
-            os.chmod(out_path, 0o644)
+        in_dir = os.environ.get("MAKEFUN_INPUT_DIR")
+        out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+        if in_dir and out_dir:
+            names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+            if len(names) != 1:
+                raise ValueError("expected exactly one .in file")
+            name = names[0]
+            out_path = os.path.join(out_dir, name[:-3] + ".out")
+            with open(os.path.join(in_dir, name)) as fh:
+                snap = json.load(fh)
+        elif len(argv) >= 3:
+            out_path = argv[2]
+            with open(argv[1]) as fh:
+                snap = json.load(fh)
         else:
-            sys.stdout.buffer.write(payload)
-            sys.stdout.buffer.write(b"\n")
+            in_dir, out_dir = "/input", "/output"
+            names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+            if len(names) != 1:
+                raise ValueError("expected exactly one .in file")
+            name = names[0]
+            out_path = os.path.join(out_dir, name[:-3] + ".out")
+            with open(os.path.join(in_dir, name)) as fh:
+                snap = json.load(fh)
+        weights = _load_weights()
+        ranked = rank_snapshot(snap, weights)
+        _write_output(out_path, ranked)
     except Exception:
-        # Last resort: answer on stdout so the run still yields valid JSON.
         try:
-            sys.stdout.buffer.write(payload)
-            sys.stdout.buffer.write(b"\n")
+            if out_path:
+                _write_output(out_path, [])
         except Exception:
             pass
     return 0
